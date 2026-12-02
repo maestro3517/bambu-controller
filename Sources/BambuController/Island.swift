@@ -48,7 +48,7 @@ private struct IslandView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(event.title).font(.headline)
                 Text(event.message).font(.subheadline).foregroundStyle(.secondary)
-                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(6).fixedSize(horizontal: false, vertical: true)
                 if let f = event.filament {
                     HStack(spacing: 6) {
                         Text("Insert").font(.caption.bold())

@@ -26,6 +26,11 @@ import Testing
         #expect(p.signingRequired && p.controlsLocked && p.movementLocked)
         feed(p, ["fun": "0"])
         #expect(!p.signingRequired)
+        // cloud-mode A1 mini: fun bit clear, but the firmware rejects the command with this HMS
+        feed(p, ["hms": [["attr": 0x05000500, "code": 0x00010007]]])
+        #expect(p.signingRequired && p.controlsLocked)
+        feed(p, ["fun": "0"])
+        #expect(p.signingRequired)
     }
 
     @Test func failResultSetsError() {

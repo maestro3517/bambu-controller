@@ -215,7 +215,7 @@ struct PopoverView: View {
             header
             tiles.disabled(printer.controlsLocked)
             Toggle("Lamp", isOn: Binding(get: { printer.lightOn }, set: { _ in printer.toggleLight() }))
-            if printer.isPrinting { printControls }
+            if printer.isPrinting { printControls.disabled(printer.controlsLocked) }
             remote.disabled(printer.movementLocked)
             if printer.isPrinting && !printer.signingRequired {
                 Text("Movement is locked while printing.").font(.caption).foregroundStyle(.secondary)

@@ -64,6 +64,8 @@ package final class Printer {
     @ObservationIgnored package var onEvent: ((PrinterEvent?) -> Void)?
     @ObservationIgnored private var lastPrintError = 0
     @ObservationIgnored private var seenHMS = Set<String>()
+    @ObservationIgnored private var funSigned = false
+    @ObservationIgnored private var rejected = false  // firmware said "MQTT Command verification failed"; cleared on new settings
     @ObservationIgnored private var hmsTable: [String: String] = [:]
     @ObservationIgnored private var hmsRequested = false
     @ObservationIgnored private var persist = false
@@ -128,7 +130,7 @@ package final class Printer {
     package func save(_ c: PrinterConfig) {
         Self.saveKeychain(c)
         config = c
-        seenHMS = []; lastPrintError = 0
+        seenHMS = []; lastPrintError = 0; rejected = false; signingRequired = funSigned
         disconnect()
         connect()
     }
@@ -229,14 +231,21 @@ package final class Printer {
             for e in h {
                 guard let a = (e["attr"] as? NSNumber)?.intValue, let c = (e["code"] as? NSNumber)?.intValue else { continue }
                 let code = Self.hmsCode(attr: a, code: c)
-                if seenHMS.insert(code).inserted { raise(.init(kind: .error, title: "Printer alert", message: errorText(code))) }
+                // The firmware rejected an unsigned command: the `fun` bit is not always set (cloud-mode A1 mini), so lock here too.
+                let verify = code == "0500_0500_0001_0007"
+                if verify { rejected = true; signingRequired = true }
+                if seenHMS.insert(code).inserted {
+                    raise(verify ? .init(kind: .error, title: "Command rejected",
+                                         message: "The printer only accepts controls in LAN-only mode with Developer Mode on. Status still works.")
+                                 : .init(kind: .error, title: "Printer alert", message: errorText(code)))
+                }
             }
         }
         if let l = (p["lights_report"] as? [[String: Any]])?.first(where: { $0["node"] is String }) {
             lightNode = lightNode ?? (l["node"] as? String)
             lightOn = (l["mode"] as? String) == "on"
         }
-        if let f = p["fun"] as? String, let v = UInt64(f, radix: 16) { signingRequired = v & 0x20000000 != 0 }
+        if let f = p["fun"] as? String, let v = UInt64(f, radix: 16) { funSigned = v & 0x20000000 != 0; signingRequired = funSigned || rejected }
         if let r = (p["result"] as? String)?.lowercased(), r == "fail" || r == "failed" {
             lastError = (p["reason"] as? String) ?? "Command failed"
         }
