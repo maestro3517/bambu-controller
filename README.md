@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" align="right" alt="">
+
 # Bambu Controller
 
 A native macOS menu bar app for Bambu Lab printers (built and tested on an A1 mini), aimed at people who swap
@@ -43,7 +45,7 @@ bar: the loaded spool, the next planned pause, and at each pause the spool to in
    screen). They are stored in the macOS Keychain, never in a file.
 3. Add your spools under Settings > Spools.
 
-Tests: `swift test`.
+Tests: `swift test`. The icon is drawn in code: `swift scripts/icon.swift docs/icon.png`, then `iconutil` into `Resources/AppIcon.icns`.
 
 ## Spool registry
 
