@@ -1,0 +1,512 @@
+import SwiftUI
+import ServiceManagement
+import BambuControllerCore
+
+@main
+struct BambuControllerApp: App {
+    @State private var printer: Printer
+
+    init() {
+        let p = Printer()
+        let island = Island(printer: p)
+        p.onEvent = { island.show($0) }
+        p.start()
+        _printer = State(initialValue: p)
+        // first run only, so turning the toggle off sticks
+        if Bundle.main.bundleIdentifier != nil, !UserDefaults.standard.bool(forKey: "didAutoRegister") {
+            UserDefaults.standard.set(true, forKey: "didAutoRegister")
+            try? SMAppService.mainApp.register()
+        }
+    }
+
+    var body: some Scene {
+        MenuBarExtra {
+            PopoverView(printer: printer)
+        } label: {
+            MenuBarLabel(printer: printer)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+/// First tap arms for 3 s, second tap inside that window runs the action.
+struct ConfirmButton<Label: View>: View {
+    let action: () -> Void
+    @ViewBuilder let label: (Bool) -> Label
+    @State private var armed = false
+    @State private var reset: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            if armed {
+                reset?.cancel(); armed = false; action()
+            } else {
+                armed = true
+                reset = Task {
+                    try? await Task.sleep(for: .seconds(3))
+                    if !Task.isCancelled { armed = false }
+                }
+            }
+        } label: { label(armed) }
+    }
+}
+
+extension ConfirmButton where Label == Text {
+    init(title: String, action: @escaping () -> Void) {
+        self.init(action: action) { Text($0 ? "Tap again to confirm" : title) }
+    }
+}
+
+private struct RingWedge: Shape {
+    var center: Double, span: Double, inner: Double, outer: Double
+    func path(in rect: CGRect) -> Path {
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        func pt(_ a: Double, _ r: Double) -> CGPoint {
+            CGPoint(x: c.x + r * cos(a * .pi / 180), y: c.y + r * sin(a * .pi / 180))
+        }
+        let a0 = center - span / 2, steps = 29
+        let angles = (0...steps).map { a0 + span * Double($0) / Double(steps) }
+        var p = Path()
+        p.move(to: pt(angles[0], outer))
+        for a in angles.dropFirst() { p.addLine(to: pt(a, outer)) }
+        for a in angles.reversed() { p.addLine(to: pt(a, inner)) }
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct RemoteButtonStyle: ButtonStyle {
+    let shape: AnyShape
+    func makeBody(configuration: Configuration) -> some View { Inner(configuration: configuration, shape: shape) }
+    struct Inner: View {
+        let configuration: ButtonStyleConfiguration
+        let shape: AnyShape
+        @Environment(\.isEnabled) private var enabled
+        var body: some View {
+            configuration.label
+                .background(shape.fill(configuration.isPressed ? Color.accentColor.opacity(0.35) : Color.secondary.opacity(0.15)))
+                .opacity(enabled ? 1 : 0.4)
+        }
+    }
+}
+
+extension Color {
+    /// Untrusted MQTT input: 6 or 8 hex digits (RRGGBB or RRGGBBAA), else nil.
+    init?(hex s: String) {
+        guard s.count == 6 || s.count == 8, let v = UInt64(s, radix: 16) else { return nil }
+        let n = s.count == 8 ? v : v << 8 | 0xFF
+        self.init(.sRGB, red: Double(n >> 24 & 0xFF) / 255, green: Double(n >> 16 & 0xFF) / 255,
+                  blue: Double(n >> 8 & 0xFF) / 255, opacity: Double(n & 0xFF) / 255)
+    }
+}
+
+private func heatColor(_ h: Printer.Heat) -> Color {
+    switch h { case .off: .secondary; case .heating: .orange; case .ready: .red }
+}
+
+private struct MenuBarContent: View {
+    let printer: Printer
+    /// Everything sits inside one capsule; while printing the capsule itself fills with progress.
+    var body: some View {
+        HStack(spacing: 5) {
+            if !printer.connected {
+                Image(systemName: "printer.fill").foregroundStyle(.gray)
+                Text("—")
+            } else {
+                if let c = Color(hex: printer.loadedColor) {   // spool in the feeder, always shown
+                    Circle().fill(c).overlay(Circle().stroke(.primary.opacity(0.6), lineWidth: 1)).frame(width: 9, height: 9)
+                }
+                switch printer.gcodeState {
+                case "PAUSE": Image(systemName: "pause.circle.fill").foregroundStyle(.yellow)
+                case "FINISH": Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                case "FAILED": Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+                default: EmptyView()
+                }
+                Image(systemName: "flame.fill").foregroundStyle(heatColor(printer.nozzleHeat))
+                Text("\(Int(printer.nozzle.rounded()))°")
+                Image(systemName: "square.3.layers.3d.bottom.filled").foregroundStyle(heatColor(printer.bedHeat))
+                Text("\(Int(printer.bed.rounded()))°")
+                if printer.isPrinting {
+                    Image(systemName: "square.stack.3d.up.fill").foregroundStyle(.blue)
+                    Text(printer.totalLayers > 0 ? "\(printer.layer)/\(printer.totalLayers)" : "\(printer.percent)%")
+                    if let n = printer.nextPause { Image(systemName: "pause.fill").foregroundStyle(.orange); Text("\(n)") }
+                    if printer.remainingMinutes > 0 {
+                        let m = printer.remainingMinutes
+                        Image(systemName: "clock.fill").foregroundStyle(.teal)
+                        Text(m >= 60 ? "\(m / 60)h\(String(format: "%02d", m % 60))m" : "\(m)m")
+                    }
+                }
+            }
+        }
+        .font(.system(size: 13, weight: .medium)).monospacedDigit().imageScale(.small)
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 9)
+        .frame(height: 20)
+        .background(alignment: .leading) {
+            GeometryReader { g in
+                Capsule().fill(Color.gray.opacity(0.25))
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(fill.opacity(0.55)).frame(width: g.size.width * progress)
+                    }
+                    .clipShape(Capsule())
+            }
+        }
+        .fixedSize()
+    }
+    var progress: Double {
+        switch printer.gcodeState {
+        case "FINISH", "FAILED": 1
+        case _ where printer.isPrinting: min(max(Double(printer.percent) / 100, 0), 1)
+        default: 0
+        }
+    }
+    var fill: Color {
+        switch printer.gcodeState { case "PAUSE": .yellow; case "FAILED": .red; default: Color(hex: printer.loadedColor) ?? .green }
+    }
+}
+
+private struct MenuBarLabel: View {
+    let printer: Printer
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        // ImageRenderer reads these in its own graph; touch them here so Observation re-renders the label
+        let _ = (printer.connected, printer.nozzle, printer.bed, printer.nozzleHeat, printer.bedHeat, printer.gcodeState, printer.percent, printer.layer, printer.totalLayers, printer.pauseLayers, printer.nextPause, printer.loadedColor, printer.remainingMinutes)
+        if let img = render() {
+            Image(nsImage: img).accessibilityLabel(printer.menuBarText)
+        } else {
+            Text(printer.menuBarText)
+        }
+    }
+    func render() -> NSImage? {
+        let r = ImageRenderer(content: MenuBarContent(printer: printer).environment(\.colorScheme, scheme))
+        r.scale = NSScreen.main?.backingScaleFactor ?? 2
+        let img = r.nsImage
+        img?.isTemplate = false
+        return img
+    }
+}
+
+struct PopoverView: View {
+    let printer: Printer
+    @State private var showSettings: Bool
+    @State private var nozzleText = ""
+    @State private var bedText = ""
+    @State private var fan = 0.0
+    @State private var ip = ""
+    @State private var serial = ""
+    @State private var code = ""
+    @State private var loginError: String?
+    @State private var launchAtLogin = PopoverView.loginOn
+    @State private var spools: [Filament] = []
+    @State private var registry = Printer.spools()  // read once, not per render
+    // requiresApproval = registered, waiting for the user in System Settings > Login Items
+    static var loginOn: Bool { [.enabled, .requiresApproval].contains(SMAppService.mainApp.status) }
+
+    init(printer: Printer) {
+        self.printer = printer
+        _showSettings = State(initialValue: printer.config == nil)
+        _ip = State(initialValue: printer.config?.ip ?? "")
+        _serial = State(initialValue: printer.config?.serial ?? "")
+        _code = State(initialValue: printer.config?.accessCode ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+            tiles.disabled(printer.controlsLocked)
+            Toggle("Lamp", isOn: Binding(get: { printer.lightOn }, set: { _ in printer.toggleLight() }))
+            if printer.isPrinting { printControls }
+            remote.disabled(printer.movementLocked)
+            if printer.isPrinting && !printer.signingRequired {
+                Text("Movement is locked while printing.").font(.caption).foregroundStyle(.secondary)
+            }
+            if printer.signingRequired {
+                Text("Controls need LAN-only + Developer Mode on the printer. Status and lamp still work.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            footer
+            if showSettings { settings }
+        }
+        .padding()
+        .frame(width: 360)
+        .background(PinTop())
+    }
+
+    var header: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(!printer.connected ? "Offline" : printer.gcodeState.isEmpty ? "Connecting…" : printer.gcodeState == "PAUSE" ? (printer.pauseReason ?? "Paused") : printer.gcodeState.capitalized)
+                    .font(.headline)
+                Spacer()
+                if printer.isPrinting {
+                    Text("Layer \(printer.layer)/\(printer.totalLayers)")
+                    Text("\(printer.remainingMinutes / 60)h \(printer.remainingMinutes % 60)m left")
+                }
+            }
+            if printer.connected, ["RUNNING", "PREPARE", "PAUSE"].contains(printer.gcodeState), !printer.pauseLayers.isEmpty {
+                let left = printer.pauseLayers.filter { $0 >= printer.layer }
+                if printer.gcodeState == "PAUSE", printer.nextPause != nil, let n = printer.insertNext {
+                    HStack(spacing: 6) {
+                        Text("Insert").font(.headline)
+                        Circle().fill(Color(hex: n.color) ?? .gray).frame(width: 14, height: 14)
+                        Text(Printer.displayName(n, spools: registry)).font(.headline).lineLimit(1).truncationMode(.tail)
+                    }
+                }
+                HStack(spacing: 4) {
+                    Text(left.first.map { "Next pause: layer \($0) · \(left.count) planned" } ?? "All planned pauses done")
+                    if let n = printer.insertNext {
+                        Circle().fill(Color(hex: n.color) ?? .gray).frame(width: 8, height: 8)
+                        Text(Printer.displayName(n, spools: registry)).lineLimit(1).truncationMode(.tail)
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            if printer.isPrinting { ProgressView(value: Double(printer.percent) / 100) }
+        }
+    }
+
+    var tiles: some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+            GridRow {
+                tempTile("Nozzle", cur: Int(printer.nozzle.rounded()), target: Int(printer.nozzleTarget), text: $nozzleText) { printer.setNozzle($0) }
+                tempTile("Bed", cur: Int(printer.bed.rounded()), target: Int(printer.bedTarget), text: $bedText) { printer.setBed($0) }
+            }
+            GridRow {
+                VStack(alignment: .leading) {
+                    Text("Part fan \(Int(fan))%").font(.caption)
+                    Slider(value: $fan, in: 0...100, step: 10) { editing in
+                        if !editing { printer.setFan(percent: Int(fan)) }
+                    }
+                }
+                .onAppear { fan = Double(printer.fanPercent) }
+                .onChange(of: printer.fanPercent) { fan = Double($1) }
+                VStack(alignment: .leading) {
+                    Text("Speed").font(.caption)
+                    Picker("Speed", selection: Binding(get: { printer.speedLevel }, set: { printer.setSpeed($0) })) {
+                        Text("Silent").tag(1); Text("Standard").tag(2)
+                        Text("Sport").tag(3); Text("Ludicrous").tag(4)
+                    }.labelsHidden()
+                }
+            }
+        }
+    }
+
+    func tempTile(_ name: String, cur: Int, target: Int, text: Binding<String>, set: @escaping (Int) -> Void) -> some View {
+        VStack(alignment: .leading) {
+            Text("\(name) \(cur) / \(target) °C").font(.caption)
+            HStack {
+                TextField("°C", text: text).frame(width: 50)
+                Button("Set") { if let v = Int(text.wrappedValue) { set(v) } }
+            }
+        }
+    }
+
+    var printControls: some View {
+        HStack {
+            Button(printer.gcodeState == "PAUSE" ? "Resume" : "Pause") { printer.gcodeState == "PAUSE" ? printer.resume() : printer.pause() }
+            ConfirmButton(title: "Stop") { printer.stop() }
+        }
+        .disabled(printer.controlsLocked)
+    }
+
+    var remote: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                xyPad
+                zColumn
+                extruderColumn
+            }
+            spoolRow
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.06)))
+    }
+
+    /// Wedge button: outer ring jogs 10 mm, inner ring 1 mm. Gaps between wedges form a diagonal X.
+    func wedge(_ deg: Double, inner: Bool, _ axis: Character, _ mm: Double, _ name: String) -> some View {
+        let shape = RingWedge(center: deg, span: 87, inner: inner ? 27 : 50, outer: inner ? 48 : 75)
+        let r = inner ? 37.5 : 62.5
+        let off = CGSize(width: cos(deg * .pi / 180) * r, height: sin(deg * .pi / 180) * r)
+        return Button { printer.jog(axis, mm) } label: {
+            ZStack {
+                Color.clear
+                if inner {
+                    Text("1").font(.system(size: 8)).foregroundStyle(.secondary).offset(off)
+                } else {
+                    VStack(spacing: 0) {
+                        Text(name).font(.caption2)
+                        Text("10").font(.system(size: 7)).foregroundStyle(.secondary)
+                    }.offset(off)
+                }
+            }.frame(width: 150, height: 150)
+        }
+        .buttonStyle(RemoteButtonStyle(shape: AnyShape(shape)))
+        .contentShape(shape)
+    }
+
+    var xyPad: some View {
+        ZStack {
+            wedge(-90, inner: false, "Y", 10, "Y"); wedge(0, inner: false, "X", 10, "X")
+            wedge(90, inner: false, "Y", -10, "-Y"); wedge(180, inner: false, "X", -10, "-X")
+            wedge(-90, inner: true, "Y", 1, ""); wedge(0, inner: true, "X", 1, "")
+            wedge(90, inner: true, "Y", -1, ""); wedge(180, inner: true, "X", -1, "")
+            ConfirmButton(action: { printer.home() }) { armed in
+                ZStack {
+                    if armed { Circle().fill(.orange) }
+                    Image(systemName: armed ? "checkmark" : "house.fill").foregroundStyle(armed ? .white : .green)
+                }.frame(width: 46, height: 46)
+                .help(armed ? "Tap again to home" : "Home")
+            }
+            .buttonStyle(RemoteButtonStyle(shape: AnyShape(Circle())))
+        }
+        .frame(width: 150, height: 150)
+    }
+
+    func zButton(_ icon: String, _ mm: Double, _ tag: String) -> some View {
+        Button { printer.jog("Z", mm) } label: {
+            HStack(spacing: 2) {
+                Image(systemName: icon)
+                Text(tag).font(.system(size: 8)).foregroundStyle(.secondary)
+            }.frame(width: 44, height: 28)
+        }
+        .buttonStyle(RemoteButtonStyle(shape: AnyShape(Capsule())))
+    }
+
+    var zColumn: some View {
+        VStack(spacing: 4) {
+            zButton("chevron.up.2", 10, "10"); zButton("chevron.up", 1, "1")
+            Text("Z").font(.caption).foregroundStyle(.secondary)
+            zButton("chevron.down", -1, "1"); zButton("chevron.down.2", -10, "10")
+        }
+    }
+
+    func roundButton(_ icon: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: icon).frame(width: 32, height: 32) }
+            .buttonStyle(RemoteButtonStyle(shape: AnyShape(Circle())))
+            .help(help)
+    }
+
+    var extruderColumn: some View {
+        VStack(spacing: 4) {
+            roundButton("chevron.up", "Retract") { printer.extrude(-10) }
+            Rectangle().fill(Color(hex: printer.spoolColor) ?? .secondary).frame(width: 2, height: 14)
+            RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.4)))
+                .overlay(Circle().fill(printer.connected ? .green : .gray).frame(width: 12, height: 12))
+                .frame(width: 30, height: 38)
+            roundButton("chevron.down", "Extrude") { printer.extrude(10) }
+            Text("Extruder").font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    var spoolRow: some View {
+        HStack {
+            Circle().fill(Color(hex: printer.loadedColor) ?? Color(hex: printer.spoolColor) ?? .gray).frame(width: 28, height: 28)
+                .overlay(Circle().stroke(Color.secondary.opacity(0.5)))
+                .overlay(Circle().fill(Color(nsColor: .windowBackgroundColor)).frame(width: 10, height: 10))
+            if printer.hasAMS {
+                HStack(spacing: 6) {
+                    ForEach(Array(printer.amsTrays.enumerated()), id: \.offset) { i, t in
+                        Group {
+                            if let t { Circle().fill(Color(hex: t.color) ?? .gray) } else { Circle().strokeBorder(Color.secondary) }
+                        }
+                        .frame(width: 14, height: 14)
+                        .padding(3)
+                        .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: i == printer.trayNow ? 2 : 0))
+                        .help(t.map { "Slot \(i + 1): \($0.name) \($0.type)" } ?? "Slot \(i + 1): empty")
+                    }
+                }
+            } else {
+                Menu(registry.first { $0.color == printer.loadedColor }?.name ?? "Which spool is loaded?") {
+                    ForEach(registry.indices, id: \.self) { i in let sp = registry[i];  Button(sp.name) { printer.setLoaded(sp.color) } }
+                    if !registry.isEmpty { Divider() }
+                    Button("Edit spools…") { showSettings = true }
+                }
+                .font(.caption).fixedSize()
+            }
+            Spacer()
+            ConfirmButton(title: "Unload") { printer.unloadExternal() }.buttonStyle(.bordered)
+            ConfirmButton(title: "Load") { printer.loadExternal() }.buttonStyle(.bordered)
+        }
+    }
+
+    var footer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Circle().fill(printer.connected ? .green : .gray).frame(width: 8, height: 8)
+                Text(printer.connected ? "Connected · LAN" : "Offline").font(.caption)
+                Spacer()
+                Button("Settings") { showSettings.toggle() }
+                Button("Quit") { NSApplication.shared.terminate(nil) }
+            }
+            if let e = printer.lastError { Text(e).font(.caption).foregroundStyle(.red) }
+        }
+    }
+
+    var settings: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField("IP", text: $ip)
+            TextField("Serial", text: $serial)
+            SecureField("Access code", text: $code)
+            Toggle("Launch at login", isOn: $launchAtLogin)
+                .onChange(of: launchAtLogin) { _, on in
+                    guard on != Self.loginOn else { return }  // also stops the write-back below from looping
+                    do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+                    catch { loginError = error.localizedDescription }
+                    launchAtLogin = Self.loginOn
+                }
+            if let e = loginError { Text(e).font(.caption).foregroundStyle(.red) }
+            Text("Spools").font(.caption).foregroundStyle(.secondary)
+            ForEach(spools.indices, id: \.self) { i in
+                let sp = $spools[i]
+                HStack(spacing: 6) {
+                    TextField("Name", text: sp.name)
+                    ColorPicker("", selection: Binding(
+                        get: { Color(hex: spools.indices.contains(i) ? spools[i].color : "") ?? .gray },
+                        set: { c in
+                            if let n = NSColor(c).usingColorSpace(.sRGB) {
+                                spools[i].color = String(format: "%02X%02X%02X", Int((n.redComponent * 255).rounded()), Int((n.greenComponent * 255).rounded()), Int((n.blueComponent * 255).rounded()))
+                            }
+                        }), supportsOpacity: false).labelsHidden()
+                    TextField("Type", text: sp.type).frame(width: 70)
+                    Button { spools.remove(at: i) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                }
+            }
+            Button("Add spool") { spools.append(Filament(name: "", color: "888888", type: "PLA")) }
+            let t = [ip, serial, code].map { $0.trimmingCharacters(in: .whitespaces) }
+            Button("Save") {
+                printer.save(PrinterConfig(ip: t[0], serial: t[1], accessCode: t[2]))
+                Printer.saveSpools(spools.filter { !$0.name.isEmpty })
+                registry = Printer.spools()
+                showSettings = false
+            }.disabled(t.contains(""))
+        }
+        .onAppear { spools = Printer.spools() }
+    }
+}
+
+/// MenuBarExtra opens its window with a gap under the menu bar; pin its top to the visible frame.
+private struct PinTop: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { V() }
+    func updateNSView(_ v: NSView, context: Context) {}
+    private final class V: NSView {
+        private var obs: NSObjectProtocol?
+        private var moveObs: NSObjectProtocol?
+        override func viewDidMoveToWindow() {
+            [obs, moveObs].compactMap { $0 }.forEach(NotificationCenter.default.removeObserver)
+            obs = nil; moveObs = nil
+            guard let w = window else { return }
+            let pin = { [weak w] (_: Notification?) in
+                guard let w, let s = w.screen ?? NSScreen.main else { return }
+                let y = s.visibleFrame.maxY - w.frame.height
+                if w.frame.maxY != s.visibleFrame.maxY { w.setFrameOrigin(NSPoint(x: w.frame.minX, y: y)) }
+            }
+            // resize alone misses a reopen at the same size; the move to the gapped origin fires too
+            obs = NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: w, queue: .main, using: pin)
+            moveObs = NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: w, queue: .main, using: pin)
+            pin(nil)
+        }
+    }
+}
