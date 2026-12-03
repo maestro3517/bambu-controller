@@ -53,7 +53,7 @@ struct ConfirmButton<Label: View>: View {
 
 extension ConfirmButton where Label == Text {
     init(title: String, action: @escaping () -> Void) {
-        self.init(action: action) { Text($0 ? "Tap again to confirm" : title) }
+        self.init(action: action) { Text($0 ? "Confirm?" : title) }
     }
 }
 
@@ -424,11 +424,11 @@ struct PopoverView: View {
                     if !registry.isEmpty { Divider() }
                     Button("Edit spools…") { showSettings = true }
                 }
-                .font(.caption).fixedSize()
+                .font(.caption).lineLimit(1)
             }
             Spacer()
-            ConfirmButton(title: "Unload") { printer.unloadExternal() }.buttonStyle(.bordered)
-            ConfirmButton(title: "Load") { printer.loadExternal() }.buttonStyle(.bordered)
+            ConfirmButton(title: "Unload") { printer.unloadExternal() }.buttonStyle(.bordered).fixedSize()
+            ConfirmButton(title: "Load") { printer.loadExternal() }.buttonStyle(.bordered).fixedSize()
         }
     }
 
