@@ -18,7 +18,7 @@ bar: the loaded spool, the next planned pause, and at each pause the spool to in
 - **Pause steps**: the app downloads the running job's .3mf from the printer (FTPS), reads its pauses and
   filament switches, and shows which spool to insert at each one.
 - **Glass island**: every status change (started, paused, resumed, finished, failed) and every printer error
-  appears at the top of the screen and stays until you dismiss it. Error texts come from Bambu's public HMS table.
+  grows out of the menu bar icon and stays until you close it or open the app. Error texts come from Bambu's public HMS table.
 - **Spools**: list your spools (name, colour, type) in Settings, any number of PTFE tubes. With an AMS the trays
   and the active tray are read from the printer automatically.
 - **Control panel**: temperatures, part fan, speed, lamp, XY/Z jog, home, extrude/retract, external spool

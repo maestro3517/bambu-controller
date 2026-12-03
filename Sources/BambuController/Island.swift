@@ -2,23 +2,42 @@ import AppKit
 import SwiftUI
 import BambuControllerCore
 
-/// Floating glass panel under the menu bar for print status changes and errors.
+/// Glass panel that grows out of the menu bar item for print status changes and errors.
+/// Closes on its cross or when the menu bar item is clicked (the popover becoming key).
 @MainActor final class Island {
     private let printer: Printer
     private var panel: NSPanel?
+    private var keyObs: NSObjectProtocol?
 
-    init(printer: Printer) { self.printer = printer }
+    init(printer: Printer) {
+        self.printer = printer
+        keyObs = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated {
+                guard let self, self.panel?.isVisible == true, (n.object as? NSWindow) !== self.panel else { return }
+                self.printer.dismissEvent()
+            }
+        }
+    }
 
     func show(_ e: Printer.PrinterEvent?) {
-        guard let e else { panel?.orderOut(nil); return }
+        guard let e else {
+            guard let p = panel, p.isVisible else { return }
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.18; p.animator().alphaValue = 0 }) { p.orderOut(nil) }
+            return
+        }
         let host = NSHostingView(rootView: IslandView(event: e, printer: printer))
         let p = panel ?? makePanel()
         panel = p
         p.contentView = host
+        p.alphaValue = 1
         let size = host.fittingSize
         p.setContentSize(size)
-        if let f = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
-            p.setFrameOrigin(NSPoint(x: f.midX - size.width / 2, y: f.maxY - size.height - 8))
+        if let s = NSScreen.main ?? NSScreen.screens.first {
+            let f = s.visibleFrame
+            // MenuBarExtra's status item lives in an NSStatusBarWindow; centre under it so the island comes out of the icon
+            let item = NSApp.windows.first { $0.className == "NSStatusBarWindow" && $0.screen == s }
+            let x = (item?.frame.midX ?? f.midX) - size.width / 2
+            p.setFrameOrigin(NSPoint(x: min(max(x, f.minX), f.maxX - size.width), y: f.maxY - size.height))
         }
         p.orderFrontRegardless()
     }
@@ -72,11 +91,12 @@ private struct IslandView: View {
             }
         }
         .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
-        .padding(12)
-        .scaleEffect(shown ? 1 : 0.9)
-        .offset(y: shown ? 0 : -12)
+        .padding([.horizontal, .bottom], 12)
+        .padding(.top, 4)
+        // grow out of the menu bar item: starts as a small pill pinned to the top edge
+        .scaleEffect(x: shown ? 1 : 0.15, y: shown ? 1 : 0.08, anchor: .top)
         .opacity(shown ? 1 : 0)
-        .onAppear { withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { shown = true } }
+        .onAppear { withAnimation(.spring(response: 0.45, dampingFraction: 0.72)) { shown = true } }
     }
 
     private var icon: (String, Color) {
