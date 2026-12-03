@@ -3,8 +3,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-swift build -c release --product BambuController
-BIN=$(swift build -c release --show-bin-path)
+# universal binary so the app also runs on Intel Macs
+ARCH="--arch arm64 --arch x86_64"
+swift build -c release $ARCH --product BambuController
+BIN=$(swift build -c release $ARCH --show-bin-path)
 
 rm -rf build/BambuController.app
 mkdir -p build/BambuController.app/Contents/MacOS
