@@ -37,13 +37,26 @@ bar: the loaded spool, the next planned pause, and at each pause the spool to in
 - Movement (jog, home, extrude, load/unload) is blocked while a print runs. Stop, Home, Load and Unload
   ask for a second tap.
 
-## Setup
+## Install (no coding needed)
+
+1. Download `BambuController.dmg` from the [latest release](https://github.com/maestro3517/bambu-controller/releases/latest)
+   and open it. It needs macOS 14 or later and runs on Apple silicon and Intel Macs.
+2. Drag **BambuController** onto the **Applications** folder.
+3. Open it from Applications. The app is not notarized by Apple, so the first time macOS says it cannot check it.
+   Click **Done**, then go to System Settings > Privacy & Security, scroll down and click **Open Anyway**.
+   You only do this once.
+4. The app lives in the menu bar (top right), not in the Dock. Click its icon, open Settings and continue with
+   step 2 below.
+
+## Build from source
 
 1. Build: `scripts/bundle.sh` builds the release binary, wraps it in `build/BambuController.app` (ad-hoc
    signed) and installs it to `~/Applications`. Needs Xcode 16+ and macOS 14+.
 2. Enter the printer IP, serial number and access code in Settings (shown on the printer
    screen). They are stored in the macOS Keychain, never in a file.
 3. Add your spools under Settings > Spools.
+
+`scripts/dmg.sh` builds the same app (universal: Apple silicon and Intel) into `build/BambuController.dmg`.
 
 Tests: `swift test`. The icon is drawn in code: `swift scripts/icon.swift docs/icon.png`, then `iconutil` into `Resources/AppIcon.icns`.
 
