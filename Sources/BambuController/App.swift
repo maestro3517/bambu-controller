@@ -487,26 +487,31 @@ struct PopoverView: View {
     }
 }
 
-/// MenuBarExtra opens its window with a gap under the menu bar; pin its top to the visible frame.
+/// MenuBarExtra opens its window with a gap under the menu bar, and leaves one when the content shrinks
+/// (a print finishing drops the progress rows); pin its top to the visible frame.
 private struct PinTop: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { V() }
     func updateNSView(_ v: NSView, context: Context) {}
     private final class V: NSView {
-        private var obs: NSObjectProtocol?
-        private var moveObs: NSObjectProtocol?
+        private var observers: [NSObjectProtocol] = []
         override func viewDidMoveToWindow() {
-            [obs, moveObs].compactMap { $0 }.forEach(NotificationCenter.default.removeObserver)
-            obs = nil; moveObs = nil
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
             guard let w = window else { return }
-            let pin = { [weak w] (_: Notification?) in
+            let pin = { [weak w] in
                 guard let w, let s = w.screen ?? NSScreen.main else { return }
                 let y = s.visibleFrame.maxY - w.frame.height
-                if w.frame.maxY != s.visibleFrame.maxY { w.setFrameOrigin(NSPoint(x: w.frame.minX, y: y)) }
+                if w.frame.minY != y { w.setFrameOrigin(NSPoint(x: w.frame.minX, y: y)) }
             }
-            // resize alone misses a reopen at the same size; the move to the gapped origin fires too
-            obs = NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: w, queue: .main, using: pin)
-            moveObs = NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: w, queue: .main, using: pin)
-            pin(nil)
+            // MenuBarExtra can set its own frame after these fire (reopen, animated resize), so pin again on the
+            // next run loop pass; didUpdate (once per event) catches anything left
+            for name in [NSWindow.didResizeNotification, NSWindow.didMoveNotification] {
+                observers.append(NotificationCenter.default.addObserver(forName: name, object: w, queue: .main) { _ in
+                    pin(); DispatchQueue.main.async(execute: pin)
+                })
+            }
+            observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didUpdateNotification, object: w, queue: .main) { _ in pin() })
+            pin()
         }
     }
 }
