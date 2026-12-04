@@ -189,6 +189,7 @@ private struct MenuBarLabel: View {
 struct PopoverView: View {
     let printer: Printer
     @State private var showSettings: Bool
+    @State private var colorRow: Int?
     @State private var nozzleText = ""
     @State private var bedText = ""
     @State private var fan = 0.0
@@ -463,16 +464,15 @@ struct PopoverView: View {
                 let sp = $spools[i]
                 HStack(spacing: 6) {
                     TextField("Name", text: sp.name)
-                    ColorPicker("", selection: Binding(
-                        get: { Color(hex: spools.indices.contains(i) ? spools[i].color : "") ?? .gray },
-                        set: { c in
-                            if let n = NSColor(c).usingColorSpace(.sRGB) {
-                                spools[i].color = String(format: "%02X%02X%02X", Int((n.redComponent * 255).rounded()), Int((n.greenComponent * 255).rounded()), Int((n.blueComponent * 255).rounded()))
-                            }
-                        }), supportsOpacity: false).labelsHidden()
+                    Button { colorRow = colorRow == i ? nil : i } label: {
+                        RoundedRectangle(cornerRadius: 4).fill(Color(hex: sp.wrappedValue.color) ?? .gray)
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.6)))
+                            .frame(width: 38, height: 20)
+                    }.buttonStyle(.plain).help("Spool colour")
                     TextField("Type", text: sp.type).frame(width: 70)
                     Button { spools.remove(at: i) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
                 }
+                if colorRow == i { palette(i) }
             }
             Button("Add spool") { spools.append(Filament(name: "", color: "888888", type: "PLA")) }
             let t = [ip, serial, code].map { $0.trimmingCharacters(in: .whitespaces) }
@@ -484,6 +484,23 @@ struct PopoverView: View {
             }.disabled(t.contains(""))
         }
         .onAppear { spools = Printer.spools() }
+    }
+
+    /// Inline colours: the system colour panel can't be used from a menu bar window (it opens behind it, and clicking
+    /// it closes the window). Hex must match the slicer's colour exactly for the spool name to show at a pause.
+    static let swatches = ["000000", "FFFFFF", "8E9089", "C12E1F", "FF6A13", "F4EE2A", "00AE42", "0A2989", "5E43B7", "F55A74"]
+    func palette(_ i: Int) -> some View {
+        HStack(spacing: 4) {
+            ForEach(Self.swatches, id: \.self) { h in
+                Button { if spools.indices.contains(i) { spools[i].color = h } } label: {
+                    Circle().fill(Color(hex: h) ?? .gray).overlay(Circle().stroke(.secondary.opacity(0.6))).frame(width: 16, height: 16)
+                }.buttonStyle(.plain)
+            }
+            TextField("Hex", text: Binding(
+                get: { spools.indices.contains(i) ? spools[i].color : "" },
+                set: { v in if spools.indices.contains(i) { spools[i].color = String(v.uppercased().filter(\.isHexDigit).prefix(6)) } }
+            )).frame(width: 64)
+        }
     }
 }
 
