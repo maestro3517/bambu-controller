@@ -4,11 +4,19 @@ import Security
 import UserNotifications
 
 package struct PrinterConfig: Codable, Equatable {
+    package var name: String
     package var ip: String
     package var serial: String
     package var accessCode: String
-    package init(ip: String, serial: String, accessCode: String) {
-        self.ip = ip; self.serial = serial; self.accessCode = accessCode
+    package init(name: String = "Printer", ip: String, serial: String, accessCode: String) {
+        self.name = name; self.ip = ip; self.serial = serial; self.accessCode = accessCode
+    }
+    package init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Printer"
+        ip = try c.decode(String.self, forKey: .ip)
+        serial = try c.decode(String.self, forKey: .serial)
+        accessCode = try c.decode(String.self, forKey: .accessCode)
     }
 }
 
@@ -69,6 +77,7 @@ package final class Printer {
     @ObservationIgnored private var hmsTable: [String: String] = [:]
     @ObservationIgnored private var hmsRequested = false
     @ObservationIgnored private var persist = false
+    @ObservationIgnored package var showName = false
     @ObservationIgnored package var jobColors: (String, String) -> [String]? = { Printer.registryColors(subtaskName: $0, gcodeFile: $1) }
     @ObservationIgnored private var jobLooked = false
     @ObservationIgnored private var jobCols: [String] = []
@@ -80,19 +89,27 @@ package final class Printer {
     @ObservationIgnored private var fetchedJob = ""
 
     package init(loadConfig: Bool = true) {
-        if loadConfig { config = Self.loadKeychain() }
-        if loadConfig {
-            persist = true
-            loadedColor = Self.loadLoadedColor()
-        }
+        if loadConfig, let c = Self.loadConfigs().first { config = c; persist = true; loadedColor = Self.loadLoadedColor(serial: c.serial) }
     }
 
-    private static func loadLoadedColor() -> String {
-        if let c = UserDefaults.standard.string(forKey: "loadedColor") { return c }
-        // One-time move from the pre-rename defaults domain.
-        guard let old = UserDefaults(suiteName: "local.bambubar"), let c = old.string(forKey: "loadedColor") else { return "" }
-        UserDefaults.standard.set(c, forKey: "loadedColor")
-        old.removeObject(forKey: "loadedColor")
+    package convenience init(config: PrinterConfig) {
+        self.init(loadConfig: false)
+        self.config = config
+        persist = true
+        loadedColor = Self.loadLoadedColor(serial: config.serial)
+    }
+
+    package static func colorKey(_ serial: String) -> String { "loadedColor.\(serial)" }
+
+    private static func loadLoadedColor(serial: String) -> String {
+        let k = colorKey(serial), d = UserDefaults.standard
+        if let c = d.string(forKey: k) { return c }
+        // One-time move of the single legacy colour (also from the pre-rename defaults domain) to the first printer that loads.
+        let old = UserDefaults(suiteName: "local.bambubar")
+        guard let c = d.string(forKey: "loadedColor") ?? old?.string(forKey: "loadedColor") else { return "" }
+        d.set(c, forKey: k)
+        d.removeObject(forKey: "loadedColor")
+        old?.removeObject(forKey: "loadedColor")
         return c
     }
 
@@ -128,7 +145,6 @@ package final class Printer {
     }
 
     package func save(_ c: PrinterConfig) {
-        Self.saveKeychain(c)
         config = c
         seenHMS = []; lastPrintError = 0; rejected = false; signingRequired = funSigned
         disconnect()
@@ -147,6 +163,8 @@ package final class Printer {
         }
         m.connect()
     }
+
+    package func shutdown() { stopped = true; disconnect() }  // not stop(): that cancels the print
 
     private func disconnect() {
         stopped = true
@@ -295,7 +313,7 @@ package final class Printer {
         let h = hex.replacingOccurrences(of: "#", with: "").uppercased()
         guard h != loadedColor else { return }
         loadedColor = h
-        if persist { UserDefaults.standard.set(h, forKey: "loadedColor") }
+        if persist { UserDefaults.standard.set(h, forKey: Self.colorKey(config?.serial ?? "")) }
     }
     /// Which colour of a job is in the nozzle: one step per pause already passed (a pause at layer L is passed once it resumes).
     package static func colorIndex(pauses: [Int], layer: Int, state: String) -> Int {
@@ -318,6 +336,8 @@ package final class Printer {
     package func dismissEvent() { event = nil; onEvent?(nil) }
 
     private func raise(_ e: PrinterEvent) {
+        var e = e
+        if showName { e = .init(kind: e.kind, title: "\(config?.name ?? "Printer") · " + e.title, message: e.message, filament: e.filament) }
         event = e
         onEvent?(e)
         let ins = e.filament.map { " · insert " + Self.displayName($0, spools: persist ? Self.spools() : []) } ?? ""
@@ -346,8 +366,8 @@ package final class Printer {
     private func errorText(_ code: String) -> String {
         hmsTable[code.replacingOccurrences(of: "_", with: "")] ?? "Code \(code)"
     }
-    private static var hmsFile: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "BambuController/hms_en.json")
+    private static func hmsFile(_ model: Substring) -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "BambuController/hms_\(model)_en.json")
     }
     nonisolated private static func parseHMS(_ d: Data) -> [String: String] {
         guard let data = (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["data"] as? [String: Any] else { return [:] }
@@ -362,7 +382,7 @@ package final class Printer {
     private func loadHMS() {
         guard persist, !hmsRequested, let c = config else { return }
         hmsRequested = true
-        let f = Self.hmsFile
+        let f = Self.hmsFile(c.serial.prefix(3))
         let cached = try? Data(contentsOf: f)
         let age = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).flatMap { $0 }
         let fresh = age.map { $0.timeIntervalSinceNow > -7 * 86400 } ?? false
@@ -531,29 +551,41 @@ package final class Printer {
 
     // MARK: Keychain (one generic-password item holding the JSON config)
 
-    private static func query(_ service: String = "BambuController") -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "config"]
+    private static func query(_ service: String = "BambuController", account: String = "config") -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+    }
+
+    package static func loadConfigs() -> [PrinterConfig] {
+        if let d = read(query(account: "printers")), let cs = decodeConfigs(d) { return cs }
+        guard let c = loadKeychain() else { return [] }
+        saveConfigs([c])  // old "config" item stays as a fallback
+        return [c]
+    }
+
+    package static func decodeConfigs(_ d: Data) -> [PrinterConfig]? { try? JSONDecoder().decode([PrinterConfig].self, from: d) }
+    static func decodeConfigs(json: String) -> [PrinterConfig]? { decodeConfigs(Data(json.utf8)) }  // test seam
+    package static func encodeConfigs(_ cs: [PrinterConfig]) -> Data? { try? JSONEncoder().encode(cs) }
+
+    package static func saveConfigs(_ cs: [PrinterConfig]) {
+        guard let d = encodeConfigs(cs) else { return }
+        let q = query(account: "printers")
+        let st = SecItemUpdate(q as CFDictionary, [kSecValueData as String: d] as CFDictionary)
+        if st == errSecItemNotFound { SecItemAdd(q.merging([kSecValueData as String: d]) { $1 } as CFDictionary, nil) }
     }
 
     private static func loadKeychain() -> PrinterConfig? {
-        if let c = read(query()) { return c }
+        if let d = read(query()), let c = try? JSONDecoder().decode(PrinterConfig.self, from: d) { return c }
         // One-time move from the pre-rename "BambuBar" item.
-        guard let c = read(query("BambuBar")) else { return nil }
-        saveKeychain(c)
+        guard let d = read(query("BambuBar")), let c = try? JSONDecoder().decode(PrinterConfig.self, from: d) else { return nil }
+        if let n = try? JSONEncoder().encode(c) { SecItemAdd(query().merging([kSecValueData as String: n]) { $1 } as CFDictionary, nil) }
         SecItemDelete(query("BambuBar") as CFDictionary)
         return c
     }
 
-    private static func read(_ q: [String: Any]) -> PrinterConfig? {
+    private static func read(_ q: [String: Any]) -> Data? {
         var out: AnyObject?
         let q = q.merging([kSecReturnData as String: true]) { $1 }
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        return try? JSONDecoder().decode(PrinterConfig.self, from: d)
-    }
-
-    private static func saveKeychain(_ c: PrinterConfig) {
-        guard let d = try? JSONEncoder().encode(c) else { return }
-        let st = SecItemUpdate(query() as CFDictionary, [kSecValueData as String: d] as CFDictionary)
-        if st == errSecItemNotFound { SecItemAdd(query().merging([kSecValueData as String: d]) { $1 } as CFDictionary, nil) }
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
+        return out as? Data
     }
 }
