@@ -4,14 +4,9 @@ import BambuControllerCore
 
 @main
 struct BambuControllerApp: App {
-    @State private var printer: Printer
+    @State private var store = Printers()
 
     init() {
-        let p = Printer()
-        let island = Island(printer: p)
-        p.onEvent = { island.show($0) }
-        p.start()
-        _printer = State(initialValue: p)
         // first run only, so turning the toggle off sticks
         if Bundle.main.bundleIdentifier != nil, !UserDefaults.standard.bool(forKey: "didAutoRegister") {
             UserDefaults.standard.set(true, forKey: "didAutoRegister")
@@ -21,11 +16,27 @@ struct BambuControllerApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            PopoverView(printer: printer)
+            PopoverView(store: store)
         } label: {
-            MenuBarLabel(printer: printer)
+            MenuBarLabel(store: store)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+/// The live printers; Settings adds and removes them at runtime.
+@MainActor @Observable final class Printers {
+    var list: [Printer] = [] { didSet { list.forEach { $0.showName = list.count > 1 } } }
+    var lastAlert: Printer?
+    let island = Island()
+    init() { Printer.loadConfigs().forEach { let p = Printer(config: $0); attach(p); list.append(p) } }
+    func attach(_ p: Printer) {
+        p.onEvent = { [weak self, weak p] e in
+            guard let self, let p else { return }
+            if let e, [.paused, .failed, .finished].contains(e.kind) { lastAlert = p }
+            island.show(e, from: p)
+        }
+        p.start()
     }
 }
 
@@ -104,24 +115,38 @@ private func heatColor(_ h: Printer.Heat) -> Color {
     switch h { case .off: .secondary; case .heating: .orange; case .ready: .red }
 }
 
+@ViewBuilder private func stateIcon(_ s: String) -> some View {
+    switch s {
+    case "PAUSE": Image(systemName: "pause.circle.fill").foregroundStyle(.yellow)
+    case "FINISH": Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+    case "FAILED": Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+    default: EmptyView()
+    }
+}
+
 private struct MenuBarContent: View {
     let printer: Printer
+    var compact = false
     /// Everything sits inside one capsule; while printing the capsule itself fills with progress.
     var body: some View {
         HStack(spacing: 5) {
             if !printer.connected {
                 Image(systemName: "printer.fill").foregroundStyle(.gray)
                 Text("—")
+            } else if compact {
+                stateIcon(printer.gcodeState)
+                if printer.isPrinting {
+                    Text("\(printer.percent)%")
+                    if printer.remainingMinutes > 0 {
+                        let m = printer.remainingMinutes
+                        Text(m >= 60 ? "\(m / 60)h\(String(format: "%02d", m % 60))m" : "\(m)m")
+                    }
+                } else { Text("\(Int(printer.nozzle.rounded()))°") }
             } else {
                 if let c = Color(hex: printer.loadedColor) {   // spool in the feeder, always shown
                     Circle().fill(c).overlay(Circle().stroke(.primary.opacity(0.6), lineWidth: 1)).frame(width: 9, height: 9)
                 }
-                switch printer.gcodeState {
-                case "PAUSE": Image(systemName: "pause.circle.fill").foregroundStyle(.yellow)
-                case "FINISH": Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                case "FAILED": Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
-                default: EmptyView()
-                }
+                stateIcon(printer.gcodeState)
                 Image(systemName: "flame.fill").foregroundStyle(heatColor(printer.nozzleHeat))
                 Text("\(Int(printer.nozzle.rounded()))°")
                 Image(systemName: "square.3.layers.3d.bottom.filled").foregroundStyle(heatColor(printer.bedHeat))
@@ -166,19 +191,29 @@ private struct MenuBarContent: View {
 }
 
 private struct MenuBarLabel: View {
-    let printer: Printer
+    let store: Printers
     @Environment(\.colorScheme) private var scheme
+    // 0 or 1 printers render as before; the empty label still shows
+    private static let blank = Printer(loadConfig: false)
     var body: some View {
+        let list = store.list
         // ImageRenderer reads these in its own graph; touch them here so Observation re-renders the label
-        let _ = (printer.connected, printer.nozzle, printer.bed, printer.nozzleHeat, printer.bedHeat, printer.gcodeState, printer.percent, printer.layer, printer.totalLayers, printer.pauseLayers, printer.nextPause, printer.loadedColor, printer.remainingMinutes)
-        if let img = render() {
-            Image(nsImage: img).accessibilityLabel(printer.menuBarText)
+        let _ = (list.count, list.map { ($0.connected, $0.nozzle, $0.bed, $0.nozzleHeat, $0.bedHeat, $0.gcodeState, $0.percent, $0.layer, $0.totalLayers, $0.pauseLayers, $0.nextPause, $0.loadedColor, $0.remainingMinutes) })
+        let text = list.map(\.menuBarText).joined(separator: ", ")
+        if let img = render(list) {
+            Image(nsImage: img).accessibilityLabel(text)
         } else {
-            Text(printer.menuBarText)
+            Text(text)
         }
     }
-    func render() -> NSImage? {
-        let r = ImageRenderer(content: MenuBarContent(printer: printer).environment(\.colorScheme, scheme))
+    func render(_ list: [Printer]) -> NSImage? {
+        let content: AnyView = list.count < 2
+            ? AnyView(MenuBarContent(printer: list.first ?? Self.blank))
+            : AnyView(HStack(spacing: 4) {
+                ForEach(list.prefix(3).indices, id: \.self) { MenuBarContent(printer: list[$0], compact: true) }
+                if list.count > 3 { Text("+\(list.count - 3)").font(.system(size: 13, weight: .medium)) }
+            })
+        let r = ImageRenderer(content: content.environment(\.colorScheme, scheme))
         r.scale = NSScreen.main?.backingScaleFactor ?? 2
         let img = r.nsImage
         img?.isTemplate = false
@@ -187,15 +222,14 @@ private struct MenuBarLabel: View {
 }
 
 struct PopoverView: View {
-    let printer: Printer
+    let store: Printers
+    @State private var selected: Int
     @State private var showSettings: Bool
     @State private var colorRow: Int?
     @State private var nozzleText = ""
     @State private var bedText = ""
     @State private var fan = 0.0
-    @State private var ip = ""
-    @State private var serial = ""
-    @State private var code = ""
+    @State private var drafts: [PrinterConfig]
     @State private var loginError: String?
     @State private var launchAtLogin = PopoverView.loginOn
     @State private var spools: [Filament] = []
@@ -203,16 +237,21 @@ struct PopoverView: View {
     // requiresApproval = registered, waiting for the user in System Settings > Login Items
     static var loginOn: Bool { [.enabled, .requiresApproval].contains(SMAppService.mainApp.status) }
 
-    init(printer: Printer) {
-        self.printer = printer
-        _showSettings = State(initialValue: printer.config == nil)
-        _ip = State(initialValue: printer.config?.ip ?? "")
-        _serial = State(initialValue: printer.config?.serial ?? "")
-        _code = State(initialValue: printer.config?.accessCode ?? "")
+    private static let blank = Printer(loadConfig: false)
+    /// clamped, so removing printers can't leave it out of range
+    var printer: Printer { store.list.isEmpty ? Self.blank : store.list[min(selected, store.list.count - 1)] }
+
+    init(store: Printers) {
+        self.store = store
+        _selected = State(initialValue: store.list.firstIndex { $0 === store.lastAlert } ?? 0)
+        _showSettings = State(initialValue: store.list.isEmpty)
+        let cs = store.list.compactMap(\.config)
+        _drafts = State(initialValue: cs.isEmpty ? [PrinterConfig(ip: "", serial: "", accessCode: "")] : cs)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if store.list.count > 1 { tabs }
             header
             tiles.disabled(printer.controlsLocked)
             Toggle("Lamp", isOn: Binding(get: { printer.lightOn }, set: { _ in printer.toggleLight() }))
@@ -232,6 +271,26 @@ struct PopoverView: View {
         .padding()
         .frame(width: 360)
         .background(PinTop())
+        .onAppear {  // each open jumps to the printer that last paused, failed or finished
+            if let i = store.list.firstIndex(where: { $0 === store.lastAlert }) { selected = i }
+            store.lastAlert = nil
+        }
+    }
+
+    var tabs: some View {
+        HStack(spacing: 6) {
+            ForEach(store.list.indices, id: \.self) { i in
+                let p = store.list[i]
+                Button { selected = i; nozzleText = ""; bedText = ""; fan = Double(p.fanPercent) } label: {
+                    HStack(spacing: 4) {
+                        Circle().fill(p.connected ? .green : .gray).frame(width: 8, height: 8)
+                        Text(p.config?.name ?? "Printer").lineLimit(1)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(i == min(selected, store.list.count - 1) ? .accentColor : .secondary)
+            }
+        }
     }
 
     var header: some View {
@@ -448,9 +507,19 @@ struct PopoverView: View {
 
     var settings: some View {
         VStack(alignment: .leading, spacing: 6) {
-            TextField("IP", text: $ip)
-            TextField("Serial", text: $serial)
-            SecureField("Access code", text: $code)
+            ForEach(drafts.indices, id: \.self) { i in
+                let d = $drafts[i]
+                HStack {
+                    TextField("Name", text: d.name)
+                    TextField("IP", text: d.ip)
+                    Button { drafts.remove(at: i) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                }
+                HStack {
+                    TextField("Serial", text: d.serial)
+                    SecureField("Access code", text: d.accessCode)
+                }
+            }
+            Button("Add printer") { drafts.append(PrinterConfig(name: "Printer \(drafts.count + 1)", ip: "", serial: "", accessCode: "")) }
             Toggle("Launch at login", isOn: $launchAtLogin)
                 .onChange(of: launchAtLogin) { _, on in
                     guard on != Self.loginOn else { return }  // also stops the write-back below from looping
@@ -475,13 +544,29 @@ struct PopoverView: View {
                 if colorRow == i { palette(i) }
             }
             Button("Add spool") { spools.append(Filament(name: "", color: "888888", type: "PLA")) }
-            let t = [ip, serial, code].map { $0.trimmingCharacters(in: .whitespaces) }
+            let cs = drafts.map { d in
+                let t = { (s: String) in s.trimmingCharacters(in: .whitespaces) }
+                return PrinterConfig(name: t(d.name).isEmpty ? "Printer" : t(d.name), ip: t(d.ip), serial: t(d.serial), accessCode: t(d.accessCode))
+            }.filter { !$0.ip.isEmpty && !$0.serial.isEmpty && !$0.accessCode.isEmpty }
             Button("Save") {
-                printer.save(PrinterConfig(ip: t[0], serial: t[1], accessCode: t[2]))
+                var seen = Set<String>()
+                let cs = cs.filter { seen.insert($0.serial).inserted }
+                Printer.saveConfigs(cs)
+                let old = store.list
+                var new: [Printer] = []
+                for c in cs {
+                    if let p = old.first(where: { $0.config?.serial == c.serial }) {
+                        if p.config != c { if var o = p.config, { o.name = c.name; return o == c }() { p.config = o } else { p.save(c) } }
+                        new.append(p)
+                    } else { let p = Printer(config: c); store.attach(p); new.append(p) }
+                }
+                old.filter { p in !new.contains { $0 === p } }.forEach { $0.shutdown() }
+                store.list = new
+                drafts = cs.isEmpty ? [PrinterConfig(ip: "", serial: "", accessCode: "")] : cs
                 Printer.saveSpools(spools.filter { !$0.name.isEmpty })
                 registry = Printer.spools()
                 showSettings = false
-            }.disabled(t.contains(""))
+            }.disabled(cs.isEmpty)
         }
         .onAppear { spools = Printer.spools() }
     }

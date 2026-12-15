@@ -5,27 +5,27 @@ import BambuControllerCore
 /// Glass panel that grows out of the menu bar item for print status changes and errors.
 /// Closes on its cross or when the menu bar item is clicked (the popover becoming key).
 @MainActor final class Island {
-    private let printer: Printer
+    private var source: Printer?
     private var panel: NSPanel?
     private var keyObs: NSObjectProtocol?
 
-    init(printer: Printer) {
-        self.printer = printer
+    init() {
         keyObs = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] n in
             MainActor.assumeIsolated {
                 guard let self, self.panel?.isVisible == true, (n.object as? NSWindow) !== self.panel else { return }
-                self.printer.dismissEvent()
+                self.source?.dismissEvent()
             }
         }
     }
 
-    func show(_ e: Printer.PrinterEvent?) {
+    func show(_ e: Printer.PrinterEvent?, from p: Printer) {
         guard let e else {
-            guard let p = panel, p.isVisible else { return }
-            NSAnimationContext.runAnimationGroup({ $0.duration = 0.18; p.animator().alphaValue = 0 }) { p.orderOut(nil) }
+            guard p === source, let panel, panel.isVisible else { return }
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.18; panel.animator().alphaValue = 0 }) { panel.orderOut(nil) }
             return
         }
-        let host = NSHostingView(rootView: IslandView(event: e, printer: printer))
+        source = p
+        let host = NSHostingView(rootView: IslandView(event: e, printer: p))
         let p = panel ?? makePanel()
         panel = p
         p.contentView = host
