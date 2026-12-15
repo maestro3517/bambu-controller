@@ -115,6 +115,12 @@ private func heatColor(_ h: Printer.Heat) -> Color {
     switch h { case .off: .secondary; case .heating: .orange; case .ready: .red }
 }
 
+/// Per-printer colours: the saved one, else one by position so printers never share a colour by default.
+let printerColors = ["0A84FF", "FF9F0A", "BF5AF2", "30D158", "FF375F", "64D2FF"]
+@MainActor func printerTint(_ p: Printer, _ i: Int) -> Color {
+    Color(hex: p.config?.color ?? "") ?? Color(hex: printerColors[i % printerColors.count])!
+}
+
 @ViewBuilder private func stateIcon(_ s: String) -> some View {
     switch s {
     case "PAUSE": Image(systemName: "pause.circle.fill").foregroundStyle(.yellow)
@@ -126,22 +132,15 @@ private func heatColor(_ h: Printer.Heat) -> Color {
 
 private struct MenuBarContent: View {
     let printer: Printer
-    var compact = false
+    var name: String? = nil   // set when several printers share the bar
+    var tint: Color? = nil
     /// Everything sits inside one capsule; while printing the capsule itself fills with progress.
     var body: some View {
         HStack(spacing: 5) {
+            if let name { Text(name).fontWeight(.bold).foregroundStyle(tint ?? .primary) }
             if !printer.connected {
                 Image(systemName: "printer.fill").foregroundStyle(.gray)
                 Text("—")
-            } else if compact {
-                stateIcon(printer.gcodeState)
-                if printer.isPrinting {
-                    Text("\(printer.percent)%")
-                    if printer.remainingMinutes > 0 {
-                        let m = printer.remainingMinutes
-                        Text(m >= 60 ? "\(m / 60)h\(String(format: "%02d", m % 60))m" : "\(m)m")
-                    }
-                } else { Text("\(Int(printer.nozzle.rounded()))°") }
             } else {
                 if let c = Color(hex: printer.loadedColor) {   // spool in the feeder, always shown
                     Circle().fill(c).overlay(Circle().stroke(.primary.opacity(0.6), lineWidth: 1)).frame(width: 9, height: 9)
@@ -174,6 +173,7 @@ private struct MenuBarContent: View {
                         Capsule().fill(fill.opacity(0.55)).frame(width: g.size.width * progress)
                     }
                     .clipShape(Capsule())
+                    .overlay { if let tint { Capsule().strokeBorder(tint, lineWidth: 1.5) } }
             }
         }
         .fixedSize()
@@ -198,7 +198,7 @@ private struct MenuBarLabel: View {
     var body: some View {
         let list = store.list
         // ImageRenderer reads these in its own graph; touch them here so Observation re-renders the label
-        let _ = (list.count, list.map { ($0.connected, $0.nozzle, $0.bed, $0.nozzleHeat, $0.bedHeat, $0.gcodeState, $0.percent, $0.layer, $0.totalLayers, $0.pauseLayers, $0.nextPause, $0.loadedColor, $0.remainingMinutes) })
+        let _ = (list.count, list.map { ($0.config, $0.connected, $0.nozzle, $0.bed, $0.nozzleHeat, $0.bedHeat, $0.gcodeState, $0.percent, $0.layer, $0.totalLayers, $0.pauseLayers, $0.nextPause, $0.loadedColor, $0.remainingMinutes) })
         let text = list.map(\.menuBarText).joined(separator: ", ")
         if let img = render(list) {
             Image(nsImage: img).accessibilityLabel(text)
@@ -210,7 +210,9 @@ private struct MenuBarLabel: View {
         let content: AnyView = list.count < 2
             ? AnyView(MenuBarContent(printer: list.first ?? Self.blank))
             : AnyView(HStack(spacing: 4) {
-                ForEach(list.prefix(3).indices, id: \.self) { MenuBarContent(printer: list[$0], compact: true) }
+                ForEach(list.prefix(3).indices, id: \.self) { i in
+                    MenuBarContent(printer: list[i], name: list[i].config?.name ?? "Printer", tint: printerTint(list[i], i))
+                }
                 if list.count > 3 { Text("+\(list.count - 3)").font(.system(size: 13, weight: .medium)) }
             })
         let r = ImageRenderer(content: content.environment(\.colorScheme, scheme))
@@ -281,14 +283,20 @@ struct PopoverView: View {
         HStack(spacing: 6) {
             ForEach(store.list.indices, id: \.self) { i in
                 let p = store.list[i]
+                let on = i == min(selected, store.list.count - 1), c = printerTint(p, i)
                 Button { selected = i; nozzleText = ""; bedText = ""; fan = Double(p.fanPercent) } label: {
-                    HStack(spacing: 4) {
-                        Circle().fill(p.connected ? .green : .gray).frame(width: 8, height: 8)
-                        Text(p.config?.name ?? "Printer").lineLimit(1)
+                    HStack(spacing: 5) {
+                        Circle().fill(on ? .white : c).frame(width: 8, height: 8)
+                        Text(p.config?.name ?? "Printer").fontWeight(on ? .bold : .regular).lineLimit(1)
+                        if !p.connected { Image(systemName: "wifi.slash").imageScale(.small) }
                     }
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .foregroundStyle(on ? .white : .primary)
+                    .background(Capsule().fill(on ? c : c.opacity(0.12)))
+                    .overlay(Capsule().strokeBorder(c, lineWidth: on ? 0 : 1))
+                    .contentShape(Capsule())
                 }
-                .buttonStyle(.bordered)
-                .tint(i == min(selected, store.list.count - 1) ? .accentColor : .secondary)
+                .buttonStyle(.plain)
             }
         }
     }
@@ -518,8 +526,17 @@ struct PopoverView: View {
                     TextField("Serial", text: d.serial)
                     SecureField("Access code", text: d.accessCode)
                 }
+                HStack(spacing: 4) {
+                    let cur = d.wrappedValue.color.isEmpty ? printerColors[i % printerColors.count] : d.wrappedValue.color
+                    ForEach(printerColors, id: \.self) { h in
+                        Button { d.wrappedValue.color = h } label: {
+                            Circle().fill(Color(hex: h)!).frame(width: 16, height: 16)
+                                .overlay(Circle().stroke(.primary, lineWidth: h == cur ? 2 : 0).padding(-2))
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(.bottom, 4)
             }
-            Button("Add printer") { drafts.append(PrinterConfig(name: "Printer \(drafts.count + 1)", ip: "", serial: "", accessCode: "")) }
+            Button("Add printer") { drafts.append(PrinterConfig(name: "Printer \(drafts.count + 1)", color: printerColors[drafts.count % printerColors.count], ip: "", serial: "", accessCode: "")) }
             Toggle("Launch at login", isOn: $launchAtLogin)
                 .onChange(of: launchAtLogin) { _, on in
                     guard on != Self.loginOn else { return }  // also stops the write-back below from looping
@@ -546,7 +563,7 @@ struct PopoverView: View {
             Button("Add spool") { spools.append(Filament(name: "", color: "888888", type: "PLA")) }
             let cs = drafts.map { d in
                 let t = { (s: String) in s.trimmingCharacters(in: .whitespaces) }
-                return PrinterConfig(name: t(d.name).isEmpty ? "Printer" : t(d.name), ip: t(d.ip), serial: t(d.serial), accessCode: t(d.accessCode))
+                return PrinterConfig(name: t(d.name).isEmpty ? "Printer" : t(d.name), color: d.color, ip: t(d.ip), serial: t(d.serial), accessCode: t(d.accessCode))
             }.filter { !$0.ip.isEmpty && !$0.serial.isEmpty && !$0.accessCode.isEmpty }
             Button("Save") {
                 var seen = Set<String>()
@@ -556,7 +573,7 @@ struct PopoverView: View {
                 var new: [Printer] = []
                 for c in cs {
                     if let p = old.first(where: { $0.config?.serial == c.serial }) {
-                        if p.config != c { if var o = p.config, { o.name = c.name; return o == c }() { p.config = o } else { p.save(c) } }
+                        if p.config != c { if var o = p.config, { o.name = c.name; o.color = c.color; return o == c }() { p.config = o } else { p.save(c) } }
                         new.append(p)
                     } else { let p = Printer(config: c); store.attach(p); new.append(p) }
                 }

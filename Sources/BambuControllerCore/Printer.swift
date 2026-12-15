@@ -5,15 +5,18 @@ import UserNotifications
 
 package struct PrinterConfig: Codable, Equatable {
     package var name: String
+    /// Hex colour that tells printers apart in the menu bar and tabs; "" = by position.
+    package var color: String
     package var ip: String
     package var serial: String
     package var accessCode: String
-    package init(name: String = "Printer", ip: String, serial: String, accessCode: String) {
-        self.name = name; self.ip = ip; self.serial = serial; self.accessCode = accessCode
+    package init(name: String = "Printer", color: String = "", ip: String, serial: String, accessCode: String) {
+        self.name = name; self.color = color; self.ip = ip; self.serial = serial; self.accessCode = accessCode
     }
     package init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Printer"
+        color = try c.decodeIfPresent(String.self, forKey: .color) ?? ""
         ip = try c.decode(String.self, forKey: .ip)
         serial = try c.decode(String.self, forKey: .serial)
         accessCode = try c.decode(String.self, forKey: .accessCode)
