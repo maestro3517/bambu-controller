@@ -619,25 +619,30 @@ private struct PinTop: NSViewRepresentable {
             observers = []
             timer?.invalidate()
             guard let w = window else { return }
-            let pin = { [weak w, weak self] in
+            var last: CGFloat = 0
+            let pin = { [weak w, weak self] (settled: Bool) in
                 guard let w, let self, w.isVisible, let s = w.screen ?? NSScreen.main else { return }
                 let c = self.convert(self.bounds, to: nil)  // the popover content, in window coordinates
-                // the window can stay taller than its content after the content shrinks, leaving empty space on top
-                let h = w.frame.height - c.maxY > 1 && c.height > 0 ? c.height : w.frame.height
+                // the window can stay taller than its content after the content shrinks, leaving empty space on top.
+                // Shrink only once the content height held still for a whole timer tick: shrinking mid-animation
+                // (a section collapsing) fights SwiftUI's own resize and the popover jumps and flickers.
+                let shrink = settled && c.height == last && w.frame.height - c.maxY > 1 && c.height > 0
+                if settled { last = c.height }
+                let h = shrink ? c.height : w.frame.height
                 let f = NSRect(x: w.frame.minX, y: s.visibleFrame.maxY - h, width: w.frame.width, height: h)
                 if f != w.frame { w.setFrame(f, display: true) }
             }
             // ponytail: 10 Hz catch-all for frame changes no notification reports; only works while the window shows
-            timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in pin() }
+            timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in pin(true) }
             // MenuBarExtra can set its own frame after these fire (reopen, animated resize), so pin again on the
             // next run loop pass; didUpdate (once per event) catches anything left
             for name in [NSWindow.didResizeNotification, NSWindow.didMoveNotification] {
                 observers.append(NotificationCenter.default.addObserver(forName: name, object: w, queue: .main) { _ in
-                    pin(); DispatchQueue.main.async(execute: pin)
+                    pin(false); DispatchQueue.main.async { pin(false) }
                 })
             }
-            observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didUpdateNotification, object: w, queue: .main) { _ in pin() })
-            pin()
+            observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didUpdateNotification, object: w, queue: .main) { _ in pin(false) })
+            pin(false)
         }
     }
 }
