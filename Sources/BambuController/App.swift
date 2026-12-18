@@ -14,11 +14,16 @@ struct BambuControllerApp: App {
         }
     }
 
+    // One menu bar item per printer (up to 3), so a click opens that printer. Declared right to left:
+    // macOS puts each new item left of the ones before it. The last slot also carries printers 4+.
     var body: some Scene {
-        MenuBarExtra {
-            PopoverView(store: store)
+        slot(2); slot(1); slot(0)
+    }
+    func slot(_ i: Int) -> some Scene {
+        MenuBarExtra(isInserted: Binding(get: { i == 0 || store.list.count > i }, set: { _ in })) {
+            PopoverView(store: store, slot: i)
         } label: {
-            MenuBarLabel(store: store)
+            MenuBarLabel(store: store, slot: i)
         }
         .menuBarExtraStyle(.window)
     }
@@ -27,13 +32,11 @@ struct BambuControllerApp: App {
 /// The live printers; Settings adds and removes them at runtime.
 @MainActor @Observable final class Printers {
     var list: [Printer] = [] { didSet { list.forEach { $0.showName = list.count > 1 } } }
-    var lastAlert: Printer?
     let island = Island()
     init() { Printer.loadConfigs().forEach { let p = Printer(config: $0); attach(p); list.append(p) } }
     func attach(_ p: Printer) {
         p.onEvent = { [weak self, weak p] e in
             guard let self, let p else { return }
-            if let e, [.paused, .failed, .finished].contains(e.kind) { lastAlert = p }
             island.show(e, from: p)
         }
         p.start()
@@ -192,11 +195,12 @@ private struct MenuBarContent: View {
 
 private struct MenuBarLabel: View {
     let store: Printers
+    let slot: Int
     @Environment(\.colorScheme) private var scheme
     // 0 or 1 printers render as before; the empty label still shows
     private static let blank = Printer(loadConfig: false)
     var body: some View {
-        let list = store.list
+        let list = store.list.count < 2 ? store.list : slot < 2 ? [store.list[slot]] : Array(store.list.dropFirst(2))
         // ImageRenderer reads these in its own graph; touch them here so Observation re-renders the label
         let _ = (list.count, list.map { ($0.config, $0.connected, $0.nozzle, $0.bed, $0.nozzleHeat, $0.bedHeat, $0.gcodeState, $0.percent, $0.layer, $0.totalLayers, $0.pauseLayers, $0.nextPause, $0.loadedColor, $0.remainingMinutes) })
         let text = list.map(\.menuBarText).joined(separator: ", ")
@@ -207,13 +211,12 @@ private struct MenuBarLabel: View {
         }
     }
     func render(_ list: [Printer]) -> NSImage? {
-        let content: AnyView = list.count < 2
-            ? AnyView(MenuBarContent(printer: list.first ?? Self.blank))
+        let i = slot, p = list.first ?? Self.blank
+        let content: AnyView = store.list.count < 2
+            ? AnyView(MenuBarContent(printer: p))
             : AnyView(HStack(spacing: 4) {
-                ForEach(list.prefix(3).indices, id: \.self) { i in
-                    MenuBarContent(printer: list[i], name: list[i].config?.name ?? "Printer", tint: printerTint(list[i], i))
-                }
-                if list.count > 3 { Text("+\(list.count - 3)").font(.system(size: 13, weight: .medium)) }
+                MenuBarContent(printer: p, name: p.config?.name ?? "Printer", tint: printerTint(p, i))
+                if list.count > 1 { Text("+\(list.count - 1)").font(.system(size: 13, weight: .medium)) }
             })
         let r = ImageRenderer(content: content.environment(\.colorScheme, scheme))
         r.scale = NSScreen.main?.backingScaleFactor ?? 2
@@ -243,9 +246,10 @@ struct PopoverView: View {
     /// clamped, so removing printers can't leave it out of range
     var printer: Printer { store.list.isEmpty ? Self.blank : store.list[min(selected, store.list.count - 1)] }
 
-    init(store: Printers) {
-        self.store = store
-        _selected = State(initialValue: store.list.firstIndex { $0 === store.lastAlert } ?? 0)
+    let slot: Int
+    init(store: Printers, slot: Int) {
+        self.store = store; self.slot = slot
+        _selected = State(initialValue: slot)
         _showSettings = State(initialValue: store.list.isEmpty)
         let cs = store.list.compactMap(\.config)
         _drafts = State(initialValue: cs.isEmpty ? [PrinterConfig(ip: "", serial: "", accessCode: "")] : cs)
@@ -253,7 +257,7 @@ struct PopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if store.list.count > 1 { tabs }
+            if slot == 2 && store.list.count > 3 { tabs }  // printers 4+ share the last menu bar item
             header
             tiles.disabled(printer.controlsLocked)
             Toggle("Lamp", isOn: Binding(get: { printer.lightOn }, set: { _ in printer.toggleLight() }))
@@ -272,11 +276,13 @@ struct PopoverView: View {
         }
         .padding()
         .frame(width: 360)
-        .background(PinTop())
-        .onAppear {  // each open jumps to the printer that last paused, failed or finished
-            if let i = store.list.firstIndex(where: { $0 === store.lastAlert }) { selected = i }
-            store.lastAlert = nil
+        .overlay {  // selected printer's colour around the whole window
+            if store.list.count > 1 {
+                let i = min(selected, store.list.count - 1)
+                RoundedRectangle(cornerRadius: 10).strokeBorder(printerTint(store.list[i], i), lineWidth: 3)
+            }
         }
+        .background(PinTop())
     }
 
     var tabs: some View {
@@ -304,6 +310,10 @@ struct PopoverView: View {
     var header: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
+                if store.list.count > 1 {
+                    let i = min(selected, store.list.count - 1)
+                    Text(printer.config?.name ?? "Printer").font(.headline).foregroundStyle(printerTint(printer, i))
+                }
                 Text(!printer.connected ? "Offline" : printer.gcodeState.isEmpty ? "Connecting…" : printer.gcodeState == "PAUSE" ? (printer.pauseReason ?? "Paused") : printer.gcodeState.capitalized)
                     .font(.headline)
                 Spacer()
